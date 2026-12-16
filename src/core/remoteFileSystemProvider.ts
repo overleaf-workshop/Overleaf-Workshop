@@ -667,6 +667,11 @@ export class VirtualFileSystem extends vscode.Disposable {
             const _res = await this.api.addDoc(identity, this.projectId, parentFolder._id, fileName);
             if (_res.type==='success') {
                 res = _res.entity;
+            } else {
+                if (_res.message!==undefined) {
+                    vscode.window.showErrorMessage(_res.message);
+                }
+                throw new Error(_res.message || 'Failed to create file');
             }
         } else {
             const parentFolderId = parentFolder._id;
@@ -677,6 +682,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 if (_res.message!==undefined) {
                     vscode.window.showErrorMessage(_res.message);
                 }
+                throw new Error(_res.message || 'Failed to upload file');
             }
         }
         if (res && res._type) {
