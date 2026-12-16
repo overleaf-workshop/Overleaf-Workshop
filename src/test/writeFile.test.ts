@@ -49,6 +49,8 @@ function setup(initialContent: string) {
     const server = {
         content: initialContent, v: 10, history: [] as {op: Op[], source: string}[],
         inRoom: false, joins: 0, publicId: 'conn1', emitted: [] as any[],
+        /** a new connection must join the doc before it may update it; `booted` once it did not */
+        mustJoin: false, booted: false,
         /** when set, runs as the next update arrives */
         beforeNextApply: undefined as undefined | (() => void),
         /** when set, the next update is applied but its callback is lost; this runs instead */
@@ -69,12 +71,19 @@ function setup(initialContent: string) {
         isUsingAlternativeConnectionScheme: false,
         updateEventHandlers(h: any) { Object.assign(handlers, h); },
         async joinDoc() {
+            if (server.booted) { throw new Error(`'joinDoc' timed out`); }
             server.joins += 1;
             server.inRoom = true;
+            server.mustJoin = false;
             return { docLines: server.content.split('\n'), version: server.v };
         },
         async applyOtUpdate(docId: string, update: any) {
             server.emitted.push(update);
+            if (server.booted) { throw new Error(`'applyOtUpdate' timed out`); }
+            if (server.mustJoin) {
+                server.booted = true;             // and socket.io does not reconnect after that
+                throw new Error(`'applyOtUpdate' rejected: not authorized`);
+            }
             const before = server.beforeNextApply;
             server.beforeNextApply = undefined;
             before?.();
@@ -117,11 +126,17 @@ function setup(initialContent: string) {
     vfs._resolveById = () => ({ path: '/main.tex', fileEntity: doc });
     vfs.pathToUri = () => uri;
     vfs.connections = [];
+    vfs.syncingDocs = new Map();
     vfs.remoteWatch();
     handlers.onConnectionAccepted(server.publicId);
 
     return {
         server, doc, editor,
+        /** the project is being joined again: its file tree is unset until that is done */
+        rejoiningProject: () => {
+            delete vfs._resolveById;              // the real lookup, not the shortcut above
+            vfs.root = undefined;
+        },
         open: async () => new TextDecoder().decode(await vfs.openFile(uri)),
         save: (text: string) => vfs.writeFile(uri, new TextEncoder().encode(text), false, true),
         /** another client (e.g. the web editor) inserts `text` at `p` */
@@ -130,6 +145,7 @@ function setup(initialContent: string) {
         reconnect: (publicId: string) => {
             server.publicId = publicId;
             server.inRoom = false;
+            server.mustJoin = true;
             handlers.onConnectionAccepted(publicId);
         },
     };
@@ -221,6 +237,61 @@ describe('VirtualFileSystem.writeFile', () => {
         await t.save('hello a');
         await settle();
         assert.strictEqual(t.server.content, '# > hello a');
+    });
+
+    it('joins the doc again before writing over a new connection', async () => {
+        const t = setup('hello');
+        await t.open();
+        await t.save('hello a');
+        await settle();
+        t.reconnect('conn2');
+        await t.save('hello a b');
+        await settle();
+        assert.strictEqual(t.server.content, 'hello a b');
+        assert.strictEqual(t.server.booted, false);
+        assert.strictEqual(t.server.joins, 2);
+    });
+
+    it('merges what others wrote while it was disconnected', async () => {
+        const t = setup('hello');
+        await t.open();
+        t.reconnect('conn2');
+        t.collaborator(0, '> ');                  // not in the doc's room: never reaches us
+        await t.save('hello a');
+        await settle();
+        assert.strictEqual(t.server.content, '> hello a');
+        assert.strictEqual(t.server.booted, false);
+    });
+
+    it('joins the doc again before re-sending a write that failed', async () => {
+        const t = setup('hello');
+        await t.open();
+        // the connection drops as the update goes out: it is applied, the callback is lost
+        t.server.loseNextCallback = () => t.reconnect('conn2');
+        await t.save('hello a');
+        await settle();
+        assert.strictEqual(t.server.content, 'hello a');
+        assert.strictEqual(t.server.booted, false);
+    });
+
+    // a handler that throws takes the whole connection down: socket.io stops reading from it
+    it('takes the ack of its write while the project is being joined again', async () => {
+        const t = setup('hello');
+        await t.open();
+        t.rejoiningProject();
+        await t.save('hello a');
+        await settle();
+        assert.strictEqual(t.doc.version, 11);
+        assert.strictEqual(t.server.joins, 1);
+    });
+
+    it('ignores ops from others while the project is being joined again', async () => {
+        const t = setup('hello');
+        await t.open();
+        t.rejoiningProject();
+        t.collaborator(0, '> ');
+        await settle();
+        assert.strictEqual(t.doc.version, 10);    // caught up by the next re-join or missed op
     });
 });
 

@@ -34,6 +34,8 @@ export interface DocumentEntity extends FileEntity {
     lastVersion?: number,
     localCache?: string,
     remoteCache?: string,
+    /** `seq` of the connection the doc was last joined on (see VirtualFileSystem.connections) */
+    joinedOn?: number,
     /** Set while one of our own updates is being reconciled with the server (see writeFile). */
     sync?: {
         done: Promise<void>,
@@ -142,6 +144,8 @@ export class VirtualFileSystem extends vscode.Disposable {
     private connections: {publicId: string, seq: number}[] = [];
     /** settles once a connection is accepted again, while the socket is disconnected */
     private reconnected?: {promise: Promise<void>, resolve: () => void};
+    /** docs with one of our own updates in flight, by id (see beginSync) */
+    private syncingDocs = new Map<string, DocumentEntity>();
     /** How long to wait for the server's ack of our own update before re-reading the doc. */
     static ownUpdateAckTimeoutMs = 5000;
     private userId: string;
@@ -386,9 +390,9 @@ export class VirtualFileSystem extends vscode.Disposable {
     _resolveById(entityId: string, root?: FolderEntity, path?:string):{
         parentFolder: FolderEntity, fileEntity: FileEntity, fileType:FileType, path:string
     } | undefined {
-        if (!this.root) {
-            throw vscode.FileSystemError.FileNotFound();
-        }
+        // The tree is unset while the project is being joined again. Server events arriving
+        // then must not throw: socket.io stops reading from a connection whose handler did.
+        if (!this.root) { return undefined; }
         root = root || this.root.rootFolder[0];
         path = path || '/';
 
@@ -556,9 +560,10 @@ export class VirtualFileSystem extends vscode.Disposable {
             },
             onFileChanged: (update:UpdateSchema) => {
                 const res = this._resolveById(update.doc);
-                if (res===undefined) { return; }
+                // our own write is found by id, with or without the file tree
+                const doc = this.syncingDocs.get(update.doc) ?? res?.fileEntity as DocumentEntity|undefined;
+                if (doc===undefined) { return; }
 
-                const doc = res.fileEntity as DocumentEntity;
                 // While one of our own updates is being reconciled (see writeFile), hand
                 // its ack over and hold remote ops back until the caches are settled.
                 if (doc.sync) {
@@ -571,7 +576,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 }
                 // An update without `op` is the ack of one of our own updates that has
                 // already been reconciled: nothing left to do.
-                if (update.op===undefined) { return; }
+                if (update.op===undefined || res===undefined) { return; }
                 this.applyRemoteUpdate(res.path, doc, update);
             },
             onSpellCheckLanguageUpdated: (language:string) => {
@@ -684,7 +689,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 EventBus.fire('fileWillOpenEvent', {uri});
                 return new TextEncoder().encode(content);
             } else {
-                const res = await this.socket.joinDoc(fileEntity._id);
+                const res = await this.joinDoc(doc);
                 const content = res.docLines.join('\n');
                 doc.version = res.version;
                 doc.remoteCache = content;
@@ -909,9 +914,10 @@ export class VirtualFileSystem extends vscode.Disposable {
                 await this.submitWrite(uri, doc, doc.unconfirmed);
                 await this.syncSettled(doc);
             }
-            if (doc.version===undefined || doc.remoteCache===undefined) {
-                // never read, or dropped after a missed op: fetch the server's copy
-                // instead of silently skipping the write
+            if (doc.version===undefined || doc.remoteCache===undefined || this.needsJoin(doc)) {
+                // never read, dropped after a missed op, or last joined on an earlier
+                // connection (ops from others may have passed by meanwhile): fetch the
+                // server's copy instead of silently skipping the write
                 await this.resyncDoc(doc);
             }
             const dmp = new DiffMatchPatch();
@@ -987,7 +993,17 @@ export class VirtualFileSystem extends vscode.Disposable {
             if (this.reconnected) {
                 await Promise.race([this.reconnected.promise, new Promise(r => setTimeout(r, 15000))]);
             }
-            write.firstConnection ??= this.connections[this.connections.length-1]?.seq ?? 0;
+            // The server refuses an update from a connection that has not joined the doc,
+            // and drops the client for it.
+            if (this.needsJoin(doc)) {
+                try {
+                    await this.joinDoc(doc);
+                } catch (err) {
+                    lastError = err;
+                    continue;
+                }
+            }
+            write.firstConnection ??= this.currentConnection;
             const resend = attempt>0 || doc.unconfirmed===write;
             // The connection current at the first attempt, or -- as socket.io buffers an emit
             // made while reconnecting -- any connection accepted since, may have carried it.
@@ -1078,6 +1094,27 @@ export class VirtualFileSystem extends vscode.Disposable {
         }
     }
 
+    private get currentConnection(): number {
+        return this.connections[this.connections.length-1]?.seq ?? 0;
+    }
+
+    /** Whether there is a newer connection than the one `doc` was joined on. */
+    private needsJoin(doc: DocumentEntity): boolean {
+        // the alternative scheme has no rooms to join
+        return !this.socket.isUsingAlternativeConnectionScheme
+            && doc.joinedOn!==undefined && doc.joinedOn!==this.currentConnection;
+    }
+
+    private async joinDoc(doc: DocumentEntity) {
+        if (this.reconnected) {
+            await Promise.race([this.reconnected.promise, new Promise(r => setTimeout(r, 15000))]);
+        }
+        const connection = this.currentConnection;
+        const res = await this.socket.joinDoc(doc._id);
+        doc.joinedOn = connection;
+        return res;
+    }
+
     private async syncSettled(doc: DocumentEntity) {
         while (doc.sync) { await doc.sync.done; }
     }
@@ -1087,6 +1124,7 @@ export class VirtualFileSystem extends vscode.Disposable {
         const done = new Promise<void>((resolve) => { release = resolve; });
         const sync = {done, release, buffered: [] as UpdateSchema[]};
         doc.sync = sync;
+        this.syncingDocs.set(doc._id, doc);
         return sync;
     }
 
@@ -1094,16 +1132,19 @@ export class VirtualFileSystem extends vscode.Disposable {
     private endSync(doc: DocumentEntity, sync: NonNullable<DocumentEntity['sync']>) {
         if (doc.sync!==sync) { return; }
         doc.sync = undefined;
+        this.syncingDocs.delete(doc._id);
         const res = this._resolveById(doc._id);
         if (res) {
             sync.buffered.forEach((update) => this.applyRemoteUpdate(res.path, doc, update));
+        } else if (sync.buffered.length>0) {
+            doc.remoteCache = undefined; // cannot apply them now: re-read on the next read or write
         }
         sync.release();
     }
 
     /** Fetch the server's copy of `doc`. `localCache` is kept: it is what the editor is based on. */
     private async resyncDoc(doc: DocumentEntity) {
-        const res = await this.socket.joinDoc(doc._id);
+        const res = await this.joinDoc(doc);
         const content = res.docLines.join('\n');
         doc.version = res.version;
         doc.lastVersion = res.version;
