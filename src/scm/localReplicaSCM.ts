@@ -156,10 +156,19 @@ export class LocalReplicaSCMProvider extends BaseSCM {
         }
     }
 
-    private matchIgnorePatterns(path: string): boolean {
+    private matchIgnorePatterns(path: string, directory = false): boolean {
         const ignorePatterns = this.getSetting<string[]>(IGNORE_SETTING_KEY) || this.ignorePatterns;
+        // The VFS prefixes paths with "/". Also accept patterns relative to the
+        // replica root, keeping the original input for rooted and negated globs.
+        const relative = path.replace(/^\//, '');
         for (const pattern of ignorePatterns) {
-            if (minimatch(path, pattern, {dot:true})) {
+            const candidate = pattern.startsWith('/') || pattern.startsWith('!') ? path : relative;
+            if (minimatch(candidate, pattern, {dot:true})) {
+                return true;
+            }
+            // "build/**" matches "build/" and its contents, but not "build".
+            if (directory && pattern.endsWith('/**') && !pattern.startsWith('!')
+                && minimatch(candidate + '/', pattern, {dot:true})) {
                 return true;
             }
         }
@@ -223,7 +232,7 @@ export class LocalReplicaSCMProvider extends BaseSCM {
                 //
                 for (const [name, type] of items) {
                     const relPath = nextRoot + name;
-                    if (this.matchIgnorePatterns(relPath)) {
+                    if (this.matchIgnorePatterns(relPath, type === vscode.FileType.Directory)) {
                         continue;
                     }
                     if (type === vscode.FileType.Directory) {
@@ -272,10 +281,6 @@ export class LocalReplicaSCMProvider extends BaseSCM {
     }
 
     private bypassSync(action:'push'|'pull', type:'update'|'delete', relPath: string, content?: Uint8Array): boolean {
-        // bypass ignore files
-        if (this.matchIgnorePatterns(relPath)) {
-            return true;
-        }
         // synchronization propagation check
         if (!this.shouldPropagate(action, relPath, content)) {
             return true;
@@ -286,6 +291,9 @@ export class LocalReplicaSCMProvider extends BaseSCM {
     }
 
     private async applySync(action:'push'|'pull', type: 'update'|'delete', relPath:string, fromUri: vscode.Uri, toUri: vscode.Uri) {
+        // Ignored temporary files may already be gone when the watcher fires.
+        // Deletes have no stat, so also protect a possible ignored directory.
+        if (this.matchIgnorePatterns(relPath, type === 'delete')) { return; }
         this.status = {status: action, message: `${type}: ${relPath}`};
 
         await (async () => {
@@ -297,6 +305,7 @@ export class LocalReplicaSCMProvider extends BaseSCM {
             } else {
                 const stat = await vscode.workspace.fs.stat(fromUri);
                 if (stat.type===vscode.FileType.Directory) {
+                    if (this.matchIgnorePatterns(relPath, true)) { return; }
                     const newContent = new Uint8Array();
                     if (this.bypassSync(action, type, relPath, newContent)) { return; }
                     await vscode.workspace.fs.createDirectory(toUri);

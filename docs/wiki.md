@@ -321,6 +321,11 @@ The entrance is available on the status bar when you open the project locally. O
 
 In the Local Replica configuration, you can choose to enable/disable the Local Replica temporarily, and configure the ignore patterns for the Local Replica.
 
+Under **Configure sync ignore patterns**, use paths relative to the replica root and separate folders with `/`.
+For example, `build/**` and `/build/**` both exclude the top-level `build` directory and its contents.
+Use `**/build/**` to exclude such directories at any depth, or `**/*.tmp.*` to skip temporary files such as `chapters/intro.tex.tmp.123`.
+Patterns apply in both directions. Adding a pattern leaves existing copies in place.
+
 ![screenshot-config-local-replica](assets/screenshot-config-local-replica.png)
 
 The project-related metadata for local replica are located in `.overleaf/settings.json` in the following format:
